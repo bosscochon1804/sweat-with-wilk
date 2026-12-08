@@ -209,12 +209,49 @@ CREATE TABLE IF NOT EXISTS follows (
   created_at TEXT NOT NULL,
   PRIMARY KEY (follower_id, followee_id)
 );
+CREATE TABLE IF NOT EXISTS potd_record (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  play_date TEXT NOT NULL,
+  play TEXT NOT NULL,
+  odds INTEGER NOT NULL,
+  result TEXT NOT NULL,
+  final_note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE(play_date, play)
+);
+CREATE TABLE IF NOT EXISTS broadcast_log (
+  day TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (day, kind)
+);
+CREATE TABLE IF NOT EXISTS app_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  type TEXT NOT NULL,
+  user_id INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS utm_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  session_key TEXT NOT NULL,
+  user_id INTEGER,
+  utm_source TEXT NOT NULL DEFAULT '(none)',
+  utm_medium TEXT NOT NULL DEFAULT '(none)',
+  utm_campaign TEXT NOT NULL DEFAULT '(none)',
+  hits INTEGER NOT NULL DEFAULT 1,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  UNIQUE(day, session_key, utm_source, utm_medium, utm_campaign)
+);
 `;
 
 async function initDb() {
   // WAL is a local-file journaling mode; remote Turso manages its own storage.
   if (DB_URL.startsWith('file:')) await client.execute('PRAGMA journal_mode = WAL');
   await client.executeMultiple(SCHEMA_SQL);
+  await seedPotdRecord();
   // Older databases predate the SGP combined-odds override — add the column
   // if it is missing. Handlers reference it only when a combined price is
   // actually supplied, and ticketJSON guards on the value.
@@ -235,6 +272,13 @@ async function initDb() {
       'CREATE INDEX IF NOT EXISTS idx_reactions_post ON community_reactions(post_id)',
       'CREATE INDEX IF NOT EXISTS idx_reactions_user ON community_reactions(user_id)',
       'CREATE INDEX IF NOT EXISTS idx_follows_followee ON follows(followee_id)',
+      'CREATE INDEX IF NOT EXISTS idx_utm_sessions_day ON utm_sessions(day)',
+      'CREATE INDEX IF NOT EXISTS idx_users_created ON users(created_at)',
+      'ALTER TABLE board_plays ADD COLUMN potd INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE board_plays ADD COLUMN edge_pct REAL',
+      'ALTER TABLE board_plays ADD COLUMN board_odds INTEGER',
+      'ALTER TABLE board_plays ADD COLUMN kill_note TEXT',
+      'CREATE INDEX IF NOT EXISTS idx_app_events_day ON app_events(day, type)',
     ]) await client.execute(sql);
   } catch { /* best-effort */ }
 }
@@ -315,6 +359,185 @@ function etDatesWindow() {
 function etHourNow() {
   const s = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hour12: false }).format(new Date());
   return parseInt(s, 10) % 24;
+}
+/* ET day boundaries as UTC ISO instants, so "today" in stats means the
+   Eastern calendar day (the app's board day), not the UTC day. Reuses the
+   etOffsetMs(Date) helper defined with the leg-time code below. */
+function etDayRange(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  let start = Date.UTC(y, m - 1, d) - etOffsetMs(new Date(Date.UTC(y, m - 1, d, 12)));
+  start = Date.UTC(y, m - 1, d) - etOffsetMs(new Date(start));
+  // ET days are 23–25h across DST, so the end is the next date's midnight.
+  const nextStr = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+  const [ny, nm, ndd] = nextStr.split('-').map(Number);
+  let end = Date.UTC(ny, nm - 1, ndd) - etOffsetMs(new Date(Date.UTC(ny, nm - 1, ndd, 12)));
+  end = Date.UTC(ny, nm - 1, ndd) - etOffsetMs(new Date(end));
+  return { start: new Date(start).toISOString(), end: new Date(end).toISOString() };
+}
+function etShiftDate(dateStr, days) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
+/* ---------------- UTM session capture + stats (2026-12-08) ----------------
+   Privacy-light: a random first-party cookie id (sww_vid) identifies a
+   browser. No IP address or User-Agent is stored. (A UA/IP hash fallback
+   was rejected: Facebook in-app traffic shares carrier IPs and identical
+   UA strings, so hashes would merge distinct visitors. Browsers that
+   block cookies count once per hit instead — a small, known overcount.) */
+const OWNER_USERNAME = process.env.OWNER_USERNAME || 'Bosscochon1804';
+function utmClean(v) {
+  const s = String(v || '').trim().slice(0, 100);
+  return s || '(none)';
+}
+async function captureUtmSession(req, res, url, { alwaysLog }) {
+  try {
+    const hasUtm = ['utm_source', 'utm_medium', 'utm_campaign'].some((k) => url.searchParams.get(k));
+    if (!alwaysLog && !hasUtm) return;
+    const cookies = parseCookies(req);
+    const day = etDateStr();
+    let sessionKey = /^[A-Za-z0-9_-]{8,64}$/.test(cookies.sww_vid || '') ? cookies.sww_vid : '';
+    if (!sessionKey) {
+      sessionKey = crypto.randomBytes(16).toString('hex');
+      res.setHeader('Set-Cookie', `sww_vid=${sessionKey}; Path=/; SameSite=Lax; Max-Age=${180 * 86400}`);
+    }
+    const u = await currentUser(req).catch(() => null);
+    const now = nowISO();
+    await db.prepare(`INSERT INTO utm_sessions (day, session_key, user_id, utm_source, utm_medium, utm_campaign, hits, first_seen, last_seen)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+      ON CONFLICT(day, session_key, utm_source, utm_medium, utm_campaign)
+      DO UPDATE SET hits = hits + 1, last_seen = excluded.last_seen, user_id = COALESCE(excluded.user_id, user_id)`)
+      .run(day, sessionKey, u ? u.id : null,
+        utmClean(url.searchParams.get('utm_source')), utmClean(url.searchParams.get('utm_medium')), utmClean(url.searchParams.get('utm_campaign')),
+        now, now);
+  } catch { /* analytics must never break a page load */ }
+}
+async function dauForDay(dateStr) {
+  const { start, end } = etDayRange(dateStr);
+  // Daily active = distinct non-owner users with any recorded activity that
+  // ET day: sign-in (sessions), a ticket, a community post/comment, or a
+  // UTM-captured visit while signed in. Reactions carry no timestamp and
+  // pre-patch days have no visit log, so older DAU is a floor, not exact.
+  const row = await db.prepare(`SELECT COUNT(DISTINCT user_id) AS n FROM (
+      SELECT user_id FROM sessions WHERE created_at >= ? AND created_at < ?
+      UNION ALL SELECT user_id FROM tickets WHERE created_at >= ? AND created_at < ?
+      UNION ALL SELECT user_id FROM community_posts WHERE created_at >= ? AND created_at < ?
+      UNION ALL SELECT user_id FROM community_comments WHERE created_at >= ? AND created_at < ?
+      UNION ALL SELECT user_id FROM utm_sessions WHERE day = ? AND user_id IS NOT NULL
+    ) WHERE user_id NOT IN (SELECT id FROM users WHERE lower(username) = lower(?))`)
+    .get(start, end, start, end, start, end, start, end, dateStr, OWNER_USERNAME);
+  return row ? Number(row.n) : 0;
+}
+/* ---------------- POTD record archive (2026-12-08) ----------------
+   Seed = the graded public record through 2026-12-07 (46-14, -0.69u at
+   flat 1u, graded at published board prices; Nov 30 graded at -1300 per
+   the Dec 1 correction). Seeded once with INSERT OR IGNORE; the morning
+   run appends new graded POTDs via POST /api/push/record. Units are
+   computed from the rows, never stored, so the page cannot drift from
+   the underlying record. */
+const POTD_SEED = [{"date": "2026-10-09", "play": "Detroit Red Wings ML", "odds": -140, "result": "L", "final": "Kraken 6, Red Wings 3"}, {"date": "2026-10-10", "play": "Indiana ML", "odds": -300, "result": "W", "final": "20-17"}, {"date": "2026-10-11", "play": "New York Rangers ML", "odds": -275, "result": "W", "final": "6-2"}, {"date": "2026-10-12", "play": "Ottawa Senators ML", "odds": 110, "result": "W", "final": "Senators 4-1"}, {"date": "2026-10-13", "play": "Boston Bruins ML", "odds": -110, "result": "W", "final": "Bruins 6, Sharks 3"}, {"date": "2026-10-14", "play": "Sam Houston ML +100 vs Western Kentucky", "odds": 100, "result": "L", "final": "Western Kentucky 16, Sam Houston 3"}, {"date": "2026-10-15", "play": "Buffalo Sabres ML -105 @ Toronto Maple Leafs", "odds": -105, "result": "W", "final": "Buffalo Sabres 5, Toronto Maple Leafs 4"}, {"date": "2026-10-16", "play": "Nick Martinez OVER 2.5 strikeouts (+105)", "odds": 105, "result": "W", "final": "Rays 7, Guardians 3"}, {"date": "2026-10-17", "play": "Boston Bruins ML +115 @ Los Angeles Kings", "odds": 115, "result": "W", "final": "Boston Bruins 4, Los Angeles Kings 1"}, {"date": "2026-10-18", "play": "Green Bay Packers ML -115 vs Dallas Cowboys", "odds": -115, "result": "W", "final": "Green Bay Packers 23, Dallas Cowboys 13"}, {"date": "2026-10-19", "play": "Toronto Maple Leafs ML -135 vs San Jose Sharks", "odds": -135, "result": "W", "final": "Toronto Maple Leafs 3, San Jose Sharks 1"}, {"date": "2026-10-20", "play": "Washington Capitals ML -150 vs Los Angeles Kings", "odds": -150, "result": "L", "final": "Los Angeles Kings 5, Washington Capitals 2"}, {"date": "2026-10-21", "play": "Ottawa Senators ML -105 vs Florida Panthers", "odds": -105, "result": "W", "final": "Ottawa Senators 5, Florida Panthers 1"}, {"date": "2026-10-22", "play": "New York Islanders ML", "odds": -115, "result": "L", "final": "Los Angeles Kings 3, New York Islanders 2 (OT)"}, {"date": "2026-10-23", "play": "San Antonio Spurs -5.5 vs Houston Rockets", "odds": -115, "result": "L", "final": "Rockets 114, Spurs 110"}, {"date": "2026-10-24", "play": "Auston Matthews ANYTIME GOAL (+125) @ Edmonton", "odds": 125, "result": "W", "final": "Maple Leafs 7, Oilers 2"}, {"date": "2026-10-25", "play": "Patrick Mahomes OVER 1.5 passing TDs", "odds": 150, "result": "L", "final": "Seahawks 20, Chiefs 3"}, {"date": "2026-10-26", "play": "Dak Prescott OVER 267.5 passing yards @ PHI", "odds": -115, "result": "L", "final": "Cowboys 38, Eagles 21 (Dak 212 passing yards)"}, {"date": "2026-10-27", "play": "Jackson Chourio OVER 1.5 total bases", "odds": 105, "result": "W", "final": "Rays 4, Brewers 3"}, {"date": "2026-10-28", "play": "Jackson Chourio OVER 1.5 total bases", "odds": 120, "result": "L", "final": "Brewers 4, Rays 1 (Chourio 1-for-4, 1 TB)"}, {"date": "2026-10-29", "play": "Kirill Kaprizov ANYTIME GOAL vs Islanders", "odds": -105, "result": "L", "final": "Islanders 4, Wild 3 (OT \u2014 Kaprizov no goal)"}, {"date": "2026-10-30", "play": "Kraken -1.5", "odds": 180, "result": "L", "final": "Flames 6, Kraken 2"}, {"date": "2026-10-31", "play": "Connor Bedard OVER 0.5 points", "odds": -170, "result": "W", "final": "Bruins 5, Blackhawks 4 (OT \u2014 Bedard 1G+1A=2 pts)"}, {"date": "2026-11-01", "play": "Colts @ Jaguars UNDER 46.5", "odds": -105, "result": "L", "final": "Jaguars 42, Colts 7"}, {"date": "2026-11-02", "play": "SPURS ML (-1400) VS JAZZ", "odds": -1400, "result": "W", "final": "Spurs 119, Jazz 97"}, {"date": "2026-11-03", "play": "IOWA ML (-5000) VS LIPSCOMB", "odds": -5000, "result": "W", "final": "Iowa 76, Lipscomb 54"}, {"date": "2026-11-04", "play": "SANTA CLARA ML (-2500) VS MILWAUKEE", "odds": -2500, "result": "W", "final": "Santa Clara 95, Milwaukee 72"}, {"date": "2026-11-05", "play": "PITTSBURGH ML (-5000) VS BUFFALO", "odds": -5000, "result": "W", "final": "Pittsburgh 80, Buffalo 61"}, {"date": "2026-11-06", "play": "PURDUE ML (-5000) VS VALPARAISO", "odds": -5000, "result": "L", "final": "Valparaiso 83, Purdue 80"}, {"date": "2026-11-07", "play": "JACKSON STATE ML (-5000) VS MISS VALLEY STATE", "odds": -5000, "result": "W", "final": "Jackson State 38, Miss Valley State 7"}, {"date": "2026-11-08", "play": "South Carolina ML -2500", "odds": -2500, "result": "W", "final": "South Carolina 78, SE Missouri State 68"}, {"date": "2026-11-09", "play": "Samuel ML -1100 vs Borg", "odds": -1100, "result": "W", "final": "Samuel 6-3, 6-2"}, {"date": "2026-11-10", "play": "Wake Forest ML -3000", "odds": -3000, "result": "W", "final": "Wake Forest 82, Charleston Southern 64"}, {"date": "2026-11-11", "play": "San Diego State ML (-10000) vs Bethune-Cookman", "odds": -10000, "result": "W", "final": "San Diego State 88, Bethune-Cookman 75"}, {"date": "2026-11-12", "play": "Guyana win -6000", "odds": -6000, "result": "W", "final": "Cayman Islands 0, Guyana 6"}, {"date": "2026-11-13", "play": "Houston Rockets ML -1800", "odds": -1800, "result": "W", "final": "Utah Jazz 118, Houston Rockets 125"}, {"date": "2026-11-14", "play": "Wake Forest ML -3000", "odds": -3000, "result": "W", "final": "Wake Forest 89, Southern Utah 51"}, {"date": "2026-11-15", "play": "Finland win -5000", "odds": -5000, "result": "W", "final": "Finland 7, San Marino 2"}, {"date": "2026-11-16", "play": "Saint Mary's ML -3000", "odds": -3000, "result": "W", "final": "Saint Mary's 94, Portland State 78"}, {"date": "2026-11-17", "play": "Dayton ML -700", "odds": -700, "result": "W", "final": "Dayton 88, Central Michigan 63"}, {"date": "2026-11-18", "play": "Lakers ML -450", "odds": -450, "result": "L", "final": "Utah 109, Lakers 97"}, {"date": "2026-11-19", "play": "Spurs ML -1100", "odds": -1100, "result": "W", "final": "Spurs 124, Clippers 112"}, {"date": "2026-11-20", "play": "Air Force ML -3000", "odds": -3000, "result": "W", "final": "Air Force 52, UTEP 3"}, {"date": "2026-11-21", "play": "North Dakota State ML -10000", "odds": -10000, "result": "W", "final": "North Dakota State 31, Northern Illinois 25"}, {"date": "2026-11-22", "play": "Buffalo Bills ML", "odds": -1600, "result": "W", "final": "Bills 26, Dolphins 9"}, {"date": "2026-11-23", "play": "Arizona ML -2000", "odds": -2000, "result": "W", "final": "Arizona 96, Colorado State 83"}, {"date": "2026-11-24", "play": "Tennessee ML -220", "odds": -220, "result": "W", "final": "Tennessee 72, Maryland 64"}, {"date": "2026-11-25", "play": "Miami (OH) ML -1400", "odds": -1400, "result": "W", "final": "Miami (OH) 85, Eastern Kentucky 72"}, {"date": "2026-11-26", "play": "Alabama ML -1300", "odds": -1300, "result": "W", "final": "Alabama 104, Kansas State 91"}, {"date": "2026-11-27", "play": "Utah ML -5000", "odds": -5000, "result": "W", "final": "Utah 52, West Virginia 28"}, {"date": "2026-11-28", "play": "Miami ML -3000", "odds": -3000, "result": "W", "final": "Miami 45, Boston College 11"}, {"date": "2026-11-29", "play": "Tulsa ML -1100", "odds": -1100, "result": "W", "final": "Tulsa 93, IU Indy 62"}, {"date": "2026-11-30", "play": "Houston Christian ML -1100 vs Western Illinois", "odds": -1300, "result": "W", "final": "Houston Christian 80, Western Illinois 65"}, {"date": "2026-12-01", "play": "Penn State ML -10000", "odds": -10000, "result": "W", "final": "Penn State 97, Albany 64"}, {"date": "2026-12-02", "play": "South Florida ML -5000", "odds": -5000, "result": "W", "final": "South Florida 94, West Florida 60"}, {"date": "2026-12-03", "play": "UC Santa Barbara ML -650", "odds": -650, "result": "L", "final": "CSU Bakersfield 72, UC Santa Barbara 67"}, {"date": "2026-12-04", "play": "Boise State ML -850", "odds": -850, "result": "W", "final": "Boise State 28, San Diego State 17"}, {"date": "2026-12-05", "play": "New Mexico ML -3000", "odds": -3000, "result": "W", "final": "New Mexico 72, New Mexico State 64"}, {"date": "2026-12-06", "play": "South Carolina ML -1400", "odds": -1400, "result": "W", "final": "South Carolina 64, UT Martin 57"}, {"date": "2026-12-07", "play": "McNeese ML -3000", "odds": -3000, "result": "W", "final": "McNeese 70, Incarnate Word 64"}];
+async function seedPotdRecord() {
+  try {
+    const ins = db.prepare('INSERT OR IGNORE INTO potd_record (play_date, play, odds, result, final_note, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+    for (const r of POTD_SEED) await ins.run(r.date, r.play, r.odds, r.result, r.final || '', nowISO());
+  } catch { /* best-effort: record page degrades to DB rows only */ }
+}
+function potdUnits(odds, result) {
+  if (result === 'L') return -1;
+  if (result === 'P') return 0;
+  return odds < 0 ? 100 / Math.abs(odds) : odds / 100;
+}
+async function buildRecord() {
+  const rows = await db.prepare('SELECT * FROM potd_record ORDER BY play_date, id').all();
+  let wins = 0, losses = 0, pushes = 0, units = 0;
+  const history = rows.map((r) => {
+    const u = potdUnits(Number(r.odds), r.result);
+    units += u;
+    if (r.result === 'W') wins++; else if (r.result === 'L') losses++; else pushes++;
+    return { date: r.play_date, play: r.play, odds: Number(r.odds), result: r.result, final: r.final_note || '', units: Math.round(u * 10000) / 10000, cumulative: Math.round(units * 10000) / 10000 };
+  });
+  return {
+    wins, losses, pushes,
+    record: `${wins}-${losses}${pushes ? '-' + pushes : ''}`,
+    units: Math.round(units * 100) / 100,
+    graded: history.length,
+    staking: 'flat 1u, graded at published board price',
+    updatedThrough: history.length ? history[history.length - 1].date : null,
+    history,
+  };
+}
+async function recordSummary() {
+  const r = await buildRecord();
+  return { wins: r.wins, losses: r.losses, pushes: r.pushes, record: r.record, units: r.units, graded: r.graded, updatedThrough: r.updatedThrough };
+}
+/* ---------------- push broadcasts (2026-12-08) ----------------
+   Reuses the existing web-push subscriptions. Broadcasts are deduped
+   per ET day + kind in broadcast_log so a re-run of the morning push
+   can never double-notify subscribers. */
+async function broadcastPush({ title, body, url, kind, dedupeDay }) {
+  const day = etDateStr();
+  if (dedupeDay !== false && kind) {
+    try {
+      const r = await db.prepare('INSERT INTO broadcast_log (day, kind, created_at) VALUES (?, ?, ?)').run(day, String(kind).slice(0, 80), nowISO());
+      if (r && r.changes === 0) return { sent: 0, skipped: 'already broadcast today' };
+    } catch { return { sent: 0, skipped: 'already broadcast today' }; }
+  }
+  if (!PUSH_ENABLED) return { sent: 0, skipped: 'push not configured' };
+  const subs = await db.prepare('SELECT * FROM push_subscriptions').all();
+  let sent = 0, pruned = 0;
+  const payload = JSON.stringify({ title: String(title || 'Sweat With Wilk').slice(0, 120), body: String(body || '').slice(0, 240), url: String(url || '/').slice(0, 200) });
+  await Promise.allSettled(subs.map(async (sub) => {
+    try {
+      await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, payload, { TTL: 3600 });
+      sent++;
+    } catch (e) {
+      if (e && (e.statusCode === 404 || e.statusCode === 410)) { pruned++; await db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(sub.id).catch(() => {}); }
+    }
+  }));
+  return { sent, pruned, subscribers: subs.length };
+}
+async function buildStats() {
+  const today = etDateStr();
+  const yesterday = etShiftDate(today, -1);
+  const weekStart = etShiftDate(today, -6);
+  const tRange = etDayRange(today);
+  const count = async (sql, ...args) => { const r = await db.prepare(sql).get(...args); return r ? Number(r.n) : 0; };
+  const registeredUsers = await count('SELECT COUNT(*) AS n FROM users');
+  const registeredUsersExcludingOwner = await count('SELECT COUNT(*) AS n FROM users WHERE lower(username) != lower(?)', OWNER_USERNAME);
+  const newUsersToday = await count('SELECT COUNT(*) AS n FROM users WHERE created_at >= ? AND created_at < ? AND lower(username) != lower(?)', tRange.start, tRange.end, OWNER_USERNAME);
+  const communityPostsToday = await count('SELECT COUNT(*) AS n FROM community_posts WHERE created_at >= ? AND created_at < ?', tRange.start, tRange.end);
+  const communityCommentsToday = await count('SELECT COUNT(*) AS n FROM community_comments WHERE created_at >= ? AND created_at < ?', tRange.start, tRange.end);
+  const nonOwnerPostsToday = await count(`SELECT COUNT(*) AS n FROM community_posts p JOIN users u ON u.id = p.user_id
+    WHERE p.created_at >= ? AND p.created_at < ? AND lower(u.username) != lower(?)`, tRange.start, tRange.end, OWNER_USERNAME);
+  const byCampaign = async (fromDay, toDay) => {
+    const rows = await db.prepare(`SELECT utm_campaign AS campaign, COUNT(DISTINCT session_key) AS n
+      FROM utm_sessions WHERE day >= ? AND day <= ? GROUP BY utm_campaign ORDER BY n DESC, campaign`).all(fromDay, toDay);
+    const out = {};
+    for (const r of rows) out[r.campaign] = Number(r.n);
+    return out;
+  };
+  return {
+    registeredUsers,
+    registeredUsersExcludingOwner,
+    newUsersToday,
+    dauToday: await dauForDay(today),
+    dauYesterday: await dauForDay(yesterday),
+    communityPostsToday,
+    communityCommentsToday,
+    nonOwnerPostsToday,
+    eventsToday: {
+      board_view: await count('SELECT COUNT(*) AS n FROM app_events WHERE day = ? AND type = ?', today, 'board_view'),
+      sign_up: await count('SELECT COUNT(*) AS n FROM app_events WHERE day = ? AND type = ?', today, 'sign_up'),
+      track: await count('SELECT COUNT(*) AS n FROM app_events WHERE day = ? AND type = ?', today, 'track'),
+    },
+    sessionsByUtmCampaign: {
+      today: await byCampaign(today, today),
+      last7d: await byCampaign(weekStart, today),
+    },
+    ownerExcludedFromActivity: OWNER_USERNAME,
+    dateET: today,
+    generatedAt: nowISO(),
+  };
 }
 
 /* ---------------- auth ---------------- */
@@ -1609,6 +1832,17 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   try {
+    /* ---- short attributed links: /go/<campaign> -> /?utm_* (Dec 8, 2026) ---- */
+    const goMatch = p.match(/^\/go\/([a-z0-9_-]{1,40})$/i);
+    if (goMatch && req.method === 'GET') {
+      const campaign = goMatch[1].toLowerCase();
+      const q = new URLSearchParams(url.searchParams);
+      if (!q.get('utm_source')) q.set('utm_source', 'fbpage');
+      if (!q.get('utm_medium')) q.set('utm_medium', 'post');
+      q.set('utm_campaign', campaign);
+      res.writeHead(302, { Location: `/?${q.toString()}` });
+      return res.end();
+    }
     /* ---- auth ---- */
     if (p === '/api/auth/signup' && req.method === 'POST') {
       const b = await readBody(req);
@@ -1946,13 +2180,21 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    /* ---- stats (token-guarded, same x-push-token pattern as /api/push/*) ---- */
+    if (p === '/api/stats' && req.method === 'GET') {
+      if (!PUSH_TOKEN || req.headers['x-push-token'] !== PUSH_TOKEN) return sendJSON(res, 403, { error: 'Bad push token.' });
+      return sendJSON(res, 200, await buildStats());
+    }
+
     /* ---- board ---- */
     if (p === '/api/board' && req.method === 'GET') {
+      await captureUtmSession(req, res, url, { alwaysLog: false });
       const date = url.searchParams.get('date') || etDateStr();
       const plays = (await db.prepare('SELECT * FROM board_plays WHERE board_date = ? ORDER BY id').all(date))
-        .map((r) => ({ id: r.id, boardDate: r.board_date, league: r.league, play: r.play, market: r.market, odds: r.odds, tier: r.tier, edgeNote: r.edge_note, sportsbook: r.sportsbook, verified: !!r.verified, verifiedAt: r.verified_at }));
+        .map((r) => ({ id: r.id, boardDate: r.board_date, league: r.league, play: r.play, market: r.market, odds: r.odds, tier: r.tier, edgeNote: r.edge_note, sportsbook: r.sportsbook, verified: !!r.verified, verifiedAt: r.verified_at, potd: !!r.potd, edgePct: r.edge_pct === null || r.edge_pct === undefined ? null : Number(r.edge_pct), boardOdds: r.board_odds === null || r.board_odds === undefined ? null : Number(r.board_odds), killNote: r.kill_note || '' }));
       const dates = (await db.prepare('SELECT DISTINCT board_date FROM board_plays ORDER BY board_date DESC LIMIT 30').all()).map((r) => r.board_date);
-      return sendJSON(res, 200, { date, plays, dates });
+      const record = await recordSummary().catch(() => null);
+      return sendJSON(res, 200, { date, plays, dates, record });
     }
     if (p === '/api/push/board' && req.method === 'POST') {
       if (!PUSH_TOKEN || req.headers['x-push-token'] !== PUSH_TOKEN) return sendJSON(res, 403, { error: 'Bad push token.' });
@@ -1960,16 +2202,72 @@ const server = http.createServer(async (req, res) => {
       const date = /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') ? b.date : etDateStr();
       const list = Array.isArray(b.plays) ? b.plays : [b];
       let inserted = 0;
-      const ins = db.prepare('INSERT OR IGNORE INTO board_plays (board_date, league, play, market, odds, tier, edge_note, sportsbook, verified, verified_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      const ins = db.prepare('INSERT OR IGNORE INTO board_plays (board_date, league, play, market, odds, tier, edge_note, sportsbook, verified, verified_at, created_at, potd, edge_pct, board_odds, kill_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       for (const pl of list) {
         if (!pl || !pl.play) continue;
         const info = await ins.run(date, String(pl.league || '').toUpperCase().slice(0, 20), String(pl.play).slice(0, 200), String(pl.market || '').slice(0, 80),
           pl.odds === null || pl.odds === undefined ? null : Math.round(Number(pl.odds)), pl.tier === 'watch' ? 'watch' : 'actionable',
           String(pl.edgeNote || '').slice(0, 300), String(pl.sportsbook || 'Hard Rock Bet').slice(0, 60), pl.verified ? 1 : 0,
-          pl.verifiedAt || (pl.verified ? nowISO() : null), nowISO());
+          pl.verifiedAt || (pl.verified ? nowISO() : null), nowISO(), pl.potd ? 1 : 0,
+          pl.edgePct === null || pl.edgePct === undefined ? null : Number(pl.edgePct),
+          pl.boardOdds === null || pl.boardOdds === undefined ? null : Math.round(Number(pl.boardOdds)),
+          String(pl.killNote || '').slice(0, 300));
         inserted += Number(info.changes);
       }
+      if (inserted > 0 && b.notify !== false) {
+        const potdPlay = list.find((pl) => pl && pl.potd && pl.play);
+        broadcastPush({
+          title: "Today's board is live",
+          body: potdPlay ? `Play of the Day: ${String(potdPlay.play).slice(0, 120)} — full board in the app.` : `${inserted} plays on today's board — open the app to track yours.`,
+          url: '/?utm_source=push&utm_medium=notification&utm_campaign=board-live',
+          kind: 'board-live',
+        }).catch(() => {});
+      }
       return sendJSON(res, 200, { ok: true, date, inserted });
+    }
+
+    /* ---- POTD record archive (public read; token-guarded append) ---- */
+    if (p === '/api/record' && req.method === 'GET') {
+      return sendJSON(res, 200, await buildRecord());
+    }
+    if (p === '/api/push/record' && req.method === 'POST') {
+      if (!PUSH_TOKEN || req.headers['x-push-token'] !== PUSH_TOKEN) return sendJSON(res, 403, { error: 'Bad push token.' });
+      const b = await readBody(req);
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') ? b.date : null;
+      const result = ['W', 'L', 'P'].includes(b.result) ? b.result : null;
+      if (!date || !b.play || !result || b.odds === null || b.odds === undefined) return sendJSON(res, 400, { error: 'date, play, odds, result (W/L/P) required.' });
+      await db.prepare(`INSERT INTO potd_record (play_date, play, odds, result, final_note, created_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(play_date, play) DO UPDATE SET odds = excluded.odds, result = excluded.result, final_note = excluded.final_note`)
+        .run(date, String(b.play).slice(0, 200), Math.round(Number(b.odds)), result, String(b.final || '').slice(0, 200), nowISO());
+      const rec = await buildRecord();
+      if (b.notify) {
+        broadcastPush({
+          title: result === 'W' ? 'POTD cashed' : result === 'L' ? 'POTD result' : 'POTD pushed',
+          body: `${String(b.play).slice(0, 100)} — record now ${rec.record}, ${rec.units >= 0 ? '+' : ''}${rec.units.toFixed(2)}u. Full archive in the app.`,
+          url: '/?utm_source=push&utm_medium=notification&utm_campaign=potd-result',
+          kind: `potd-result:${date}`,
+        }).catch(() => {});
+      }
+      return sendJSON(res, 200, { ok: true, record: rec.record, units: rec.units, graded: rec.graded });
+    }
+
+    /* ---- push broadcast to all subscribers (token-guarded) ---- */
+    if (p === '/api/push/broadcast' && req.method === 'POST') {
+      if (!PUSH_TOKEN || req.headers['x-push-token'] !== PUSH_TOKEN) return sendJSON(res, 403, { error: 'Bad push token.' });
+      const b = await readBody(req);
+      if (!b.title && !b.body) return sendJSON(res, 400, { error: 'title or body required.' });
+      const out = await broadcastPush({ title: b.title, body: b.body, url: b.url, kind: b.kind || null, dedupeDay: b.dedupeDay });
+      return sendJSON(res, 200, { ok: true, ...out });
+    }
+
+    /* ---- lightweight funnel events (board_view / sign_up / track) ---- */
+    if (p === '/api/events' && req.method === 'POST') {
+      const b = await readBody(req);
+      const type = ['board_view', 'sign_up', 'track'].includes(b.type) ? b.type : null;
+      if (!type) return sendJSON(res, 400, { error: 'Unknown event type.' });
+      const u = await currentUser(req).catch(() => null);
+      await db.prepare('INSERT INTO app_events (day, type, user_id, created_at) VALUES (?, ?, ?, ?)').run(etDateStr(), type, u ? u.id : null, nowISO());
+      return sendJSON(res, 200, { ok: true });
     }
     if (p === '/api/push/ticket' && req.method === 'POST') {
       if (!PUSH_TOKEN || req.headers['x-push-token'] !== PUSH_TOKEN) return sendJSON(res, 403, { error: 'Bad push token.' });
@@ -2219,6 +2517,7 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/')) return sendJSON(res, 404, { error: 'Not found.' });
 
     /* ---- static / PWA ---- */
+    if (p === '/' && req.method === 'GET') await captureUtmSession(req, res, url, { alwaysLog: true });
     const STATIC_OK = new Set(['index.html', 'app.js', 'styles.css', 'manifest.json', 'sw.js', 'icon.svg']);
     const rel = (p === '/' ? 'index.html' : p.replace(/^\/+/, ''));
     let filePath = path.join(PUBLIC_DIR, rel);
@@ -2235,6 +2534,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': types[ext] || 'application/octet-stream', 'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600' });
     return res.end(fs.readFileSync(filePath));
   } catch (e) {
+    console.error(e && e.stack ? e.stack : e);
     return sendJSON(res, 500, { error: 'Server error: ' + (e && e.message ? e.message : 'unknown') });
   }
 });

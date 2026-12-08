@@ -59,7 +59,7 @@ const state = {
   _cached: { tickets: false, board: false, bankroll: false },
 };
 
-const MORE_VIEWS = ['props', 'news', 'bankroll', 'account'];
+const MORE_VIEWS = ['props', 'news', 'bankroll', 'account', 'record'];
 function renderMore() { /* static menu lives in index.html (#view-more) */ }
 
 /* ============ INSTANT-OPEN CACHE (v26) ============
@@ -154,7 +154,7 @@ function render() {
   renderProfileChip();
   renderHeaderBits();
   updateFab();
-  ({ home: renderHome, tickets: renderTickets, scores: renderScores, props: renderProps, news: renderNews, community: renderCommunity, board: renderBoard, people: renderPeople, bankroll: renderBankroll, account: renderAccount, more: renderMore })[state.view]();
+  ({ home: renderHome, tickets: renderTickets, scores: renderScores, props: renderProps, news: renderNews, community: renderCommunity, board: renderBoard, people: renderPeople, bankroll: renderBankroll, account: renderAccount, record: renderRecord, more: renderMore })[state.view]();
 }
 
 /* ================= TICKETS ================= */
@@ -1267,6 +1267,41 @@ async function toggleSheetGameAlert(eventId) {
   } catch (e) { showToast(e.message); }
 }
 
+/* ================= FUNNEL EVENTS + RECORD ARCHIVE (2026-12-08) ================= */
+function fireEvent(type) { try { api('POST', '/api/events', { type }).catch(() => {}); } catch { /* analytics never blocks the UI */ } }
+async function renderRecord() {
+  const el = $('#view-record');
+  el.innerHTML = `<h2>Play of the Day — Record Archive</h2>${skeletonHTML(3)}`;
+  try {
+    const d = await api('GET', '/api/record');
+    const u = d.units;
+    const uTxt = `${u >= 0 ? '+' : ''}${Number(u).toFixed(2)}u`;
+    // cumulative units graph (inline SVG from the graded history)
+    const pts = d.history.map((h) => h.cumulative);
+    let graph = '';
+    if (pts.length > 1) {
+      const min = Math.min(0, ...pts), max = Math.max(0, ...pts), span = (max - min) || 1;
+      const W = 320, H = 90, pad = 6;
+      const xy = pts.map((v, i) => `${(pad + (i * (W - 2 * pad)) / (pts.length - 1)).toFixed(1)},${(H - pad - ((v - min) / span) * (H - 2 * pad)).toFixed(1)}`).join(' ');
+      const zeroY = (H - pad - ((0 - min) / span) * (H - 2 * pad)).toFixed(1);
+      graph = `<div class="card tight"><div class="small muted" style="margin-bottom:6px">Cumulative units — flat 1u, graded at published board price</div>
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto" role="img" aria-label="Cumulative units graph"><line x1="${pad}" y1="${zeroY}" x2="${W - pad}" y2="${zeroY}" stroke="var(--border,#333)" stroke-dasharray="3 3"/><polyline points="${xy}" fill="none" stroke="var(--mint,#2ecc71)" stroke-width="2"/></svg>
+        <div class="row between small muted"><span>${esc(d.history[0].date)}</span><span>now ${uTxt}</span><span>${esc(d.updatedThrough || '')}</span></div></div>`;
+    }
+    const rows = [...d.history].reverse().map((h) => `<div class="card tight"><div class="row between"><strong>${esc(h.play)}</strong><span class="pill ${h.result === 'W' ? 'won' : h.result === 'L' ? 'lost' : 'push'}">${h.result === 'W' ? 'WIN' : h.result === 'L' ? 'LOSS' : 'PUSH'}</span></div>
+      <div class="small muted">${fmtDay(h.date)} · ${fmtOdds(h.odds)} · ${h.units >= 0 ? '+' : ''}${Number(h.units).toFixed(2)}u${h.final ? ' · ' + esc(h.final) : ''}</div></div>`).join('');
+    el.innerHTML = `<h2>Play of the Day — Record Archive</h2>
+      <div class="card"><div class="row between wrap"><div><div class="num" style="font-size:28px;font-weight:900">${esc(d.record)}</div><div class="small muted">POTD record · ${d.graded} graded plays</div></div>
+      <div style="text-align:right"><div class="num" style="font-size:28px;font-weight:900">${uTxt}</div><div class="small muted">net units · flat 1u</div></div></div>
+      <div class="small muted" style="margin-top:8px">Every graded Play of the Day, wins and losses, graded at the published board price. Updated through ${esc(d.updatedThrough || '—')}. Past results do not guarantee future outcomes.</div>
+      <div style="margin-top:10px"><button class="btn" onclick="showView('board')">See today's board</button></div></div>
+      ${graph}
+      <h3>Full history</h3>${rows}` + rgFooterHTML();
+  } catch (e) {
+    el.innerHTML = `<h2>Play of the Day — Record Archive</h2><div class="err">${esc(e.message)}</div>`;
+  }
+}
+
 /* ================= BOARD ================= */
 async function renderBoard() {
   const el = $('#view-board');
@@ -1279,18 +1314,68 @@ function boardTop30HTML(d) {
     const dateOpts = (d.dates || []).map((x) => `<option value="${x}" ${x === d.date ? 'selected' : ''}>${fmtDay(x)}</option>`).join('');
     const actionable = d.plays.filter((x) => x.tier !== 'watch');
     const watch = d.plays.filter((x) => x.tier === 'watch');
-    const playCard = (pl) => `<div class="card tight"><div class="row between"><strong>${esc(pl.play)}</strong><span>${pl.odds !== null && pl.odds !== undefined ? fmtOdds(pl.odds) : ''}</span></div>
+    const edgeBand = (pl) => {
+      if (pl.edgePct === null || pl.edgePct === undefined) return '';
+      const e = Number(pl.edgePct);
+      const band = e >= 8 ? '8+ pt edge' : e >= 5 ? '5–8 pt edge' : e >= 3 ? '3–5 pt edge' : 'under 3 pt edge';
+      return `<span class="pill">Edge +${e.toFixed(1)} pts · ${band}</span>`;
+    };
+    const depthLine = (pl) => {
+      const bits = [];
+      const eb = edgeBand(pl); if (eb) bits.push(eb);
+      if (pl.boardOdds !== null && pl.boardOdds !== undefined && pl.odds !== null && pl.odds !== undefined && Number(pl.boardOdds) !== Number(pl.odds)) {
+        bits.push(`<span class="pill">Board ${fmtOdds(pl.boardOdds)} → re-verified ${fmtOdds(pl.odds)}</span>`);
+      }
+      if (pl.killNote) bits.push(`<span class="pill lost">Killed at re-check</span>`);
+      return bits.length ? `<div class="row wrap" style="gap:6px;margin-top:6px">${bits.join('')}</div>` : '';
+    };
+    const playCard = (pl) => `<div class="card tight"><div class="row between"><strong>${pl.potd ? '🎯 PLAY OF THE DAY — ' : ''}${esc(pl.play)}</strong><span>${pl.odds !== null && pl.odds !== undefined ? fmtOdds(pl.odds) : ''}</span></div>
       <div class="small muted">${esc(pl.league)}${pl.market ? ' · ' + esc(pl.market) : ''} · ${esc(pl.sportsbook)}</div>
+      ${depthLine(pl)}
       ${pl.edgeNote ? `<div class="small" style="margin-top:4px">${esc(pl.edgeNote)}</div>` : ''}
-      ${pl.verified ? `<div class="small" style="color:var(--mint);margin-top:4px">✓ Verified on Hard Rock Bet${pl.verifiedAt ? ' · ' + fmtDateTime(pl.verifiedAt) : ''}</div>` : ''}</div>`;
+      ${pl.killNote ? `<div class="small" style="margin-top:4px;color:var(--red,#e74c3c)">Re-check kill: ${esc(pl.killNote)}</div>` : ''}
+      ${pl.verified ? `<div class="small" style="color:var(--mint);margin-top:4px">✓ Price checked this morning${pl.verifiedAt ? ' · ' + fmtDateTime(pl.verifiedAt) : ''}</div>` : ''}
+      <div style="margin-top:8px"><button class="btn" onclick="trackPlay(${pl.id})">🎯 Track this play</button></div></div>`;
+    const potdPlay = d.plays.find((x) => x.potd);
+    const killed = d.plays.filter((x) => x.killNote);
+    const rec = d.record;
+    const guestDoor = `<div class="card"><div class="small muted">FREE TO READ — NO ACCOUNT NEEDED</div>
+      ${potdPlay ? `<div style="margin-top:6px"><strong>🎯 Play of the Day: ${esc(potdPlay.play)}</strong> <span>${potdPlay.odds !== null && potdPlay.odds !== undefined ? fmtOdds(potdPlay.odds) : ''}</span></div>` : `<div style="margin-top:6px"><strong>No Play of the Day today</strong> <span class="small muted">— no play cleared the bar at re-verified prices. The full board below still grades tonight.</span></div>`}
+      ${rec ? `<div class="small" style="margin-top:6px">POTD record: <strong>${esc(rec.record)}</strong> · ${rec.units >= 0 ? '+' : ''}${Number(rec.units).toFixed(2)}u (flat 1u) · <a href="#" onclick="showView('record');return false">full record archive</a></div>` : ''}
+      <div class="small muted" style="margin-top:6px">The full board depth below — edge bands, board vs re-verified prices, and the re-check kill log — is free to read. Sign up free to track plays, build your own record, and get alerts.</div>
+      ${state.user ? '' : `<div style="margin-top:8px"><button class="btn" onclick="showView('account')">Sign up free</button></div>`}</div>`;
+    const killLog = killed.length ? `<h3>Re-check kill log</h3><div class="card tight"><div class="small muted">Plays the morning re-check killed before posting — shown so the board never quietly rewrites itself.</div>${killed.map((pl) => `<div class="small" style="margin-top:6px"><strong>${esc(pl.play)}</strong> — ${esc(pl.killNote)}</div>`).join('')}</div>` : '';
     return `
       <div class="row between wrap"><div class="muted">${fmtDay(d.date)}</div>
       ${dateOpts ? `<select class="picker" onchange="state.boardDate=this.value;renderBoard()">${dateOpts}</select>` : ''}</div>
       <div style="height:10px"></div>
       ${d.plays.length === 0 ? `<div class="card"><div class="empty">Today's Board hasn't landed yet — it lands by 7:00 AM ET.<br>Past boards stay archived by date and still count in your Bankroll.</div></div>` : ''}
-      ${actionable.length ? `<h3>Actionable — +EV</h3>${actionable.map(playCard).join('')}` : ''}
-      ${watch.length ? `<h3>Watch</h3>${watch.map(playCard).join('')}` : ''}` + rgFooterHTML();
+      ${guestDoor}
+      ${actionable.length ? `<h3>Actionable</h3>${actionable.map(playCard).join('')}` : ''}
+      ${watch.length ? `<h3>Watch</h3>${watch.map(playCard).join('')}` : ''}
+      ${killLog}` + rgFooterHTML();
 }
+// One-tap habit loop (Dec 8, 2026): track a board play as a personal ticket.
+async function trackPlay(playId) {
+  const board = state.boardCache;
+  const pl = board && (board.plays || []).find((x) => x.id === playId);
+  if (!pl) return;
+  if (!state.user) { showView('account'); return; }
+  try {
+    await api('POST', '/api/tickets', {
+      title: (pl.potd ? 'POTD — ' : 'Board — ') + pl.play,
+      sportsbook: pl.sportsbook || 'Hard Rock Bet',
+      stake: 1,
+      source: 'manual',
+      legs: [{ league: pl.league || '', gameLabel: '', selection: pl.play, market: pl.market || '', line: '', odds: pl.odds ?? -110, startsAt: '' }],
+    });
+    fireEvent('track');
+    showView('tickets');
+  } catch (e) {
+    alert(e.message || 'Could not track that play.');
+  }
+}
+
 async function renderBoardTop30() {
   const body = () => $('#board-body');
   let painted = false;
@@ -1299,6 +1384,7 @@ async function renderBoardTop30() {
   try {
     const wantDate = state.boardDate;
     const d = await api('GET', `/api/board${wantDate ? `?date=${wantDate}` : ''}`);
+    if (!wantDate) fireEvent('board_view');
     state.boardDate = d.date;
     if (!wantDate) { state.boardCache = d; state._cached.board = true; cacheSet('board', d); }
     const b = body(); if (b) b.innerHTML = boardTop30HTML(d);
@@ -1489,6 +1575,7 @@ async function doSignUp() {
   const err = $('#su-error');
   try {
     const d = await api('POST', '/api/auth/signup', { username: $('#su-user').value.trim(), email: $('#su-email').value.trim(), password: $('#su-pass').value });
+    fireEvent('sign_up');
     await refreshMe();
     openSheet(`<h3>Save your recovery codes</h3>
       <p class="small muted">These 8 codes are shown <strong>once</strong>. Each one can reset your password a single time. Screenshot them or write them down somewhere safe.</p>
