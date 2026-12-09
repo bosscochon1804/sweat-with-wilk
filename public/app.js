@@ -510,7 +510,7 @@ function renderTicketsLight() {
   $$('#view-tickets .seg button').forEach((b) => b.classList.toggle('on', b.textContent.trim().toLowerCase() === state.ticketSeg));
   const vis = filteredTickets();
   const q = (state.ticketQuery || '').trim();
-  list.innerHTML = vis.length ? vis.map(ticketCardHTML).join('') : `<div class="dashed-empty">${q ? `No tickets match &ldquo;${esc(q)}&rdquo;.` : (state.ticketSeg === 'settled' ? 'Nothing settled yet — settled tickets land here 12 hours after their verified result.' : 'No current tickets.<br>Tap + Add Ticket to sweat your first one.')}</div>`;
+  list.innerHTML = vis.length ? vis.map(ticketCardHTML).join('') + (state.ticketSeg === 'settled' ? kofiCardHTML('settled') : '') : `<div class="dashed-empty">${q ? `No tickets match &ldquo;${esc(q)}&rdquo;.` : (state.ticketSeg === 'settled' ? 'Nothing settled yet — settled tickets land here 12 hours after their verified result.' : 'No current tickets.<br>Tap + Add Ticket to sweat your first one.')}</div>`;
   const cnt = $('#ticket-count'); if (cnt) cnt.textContent = q ? `${vis.length} of ${state.tickets.length} tickets` : '';
   const clr = $('#ticket-search-clear'); if (clr) clr.hidden = !q;
   if (state.expandedTickets) for (const t of vis) if (state.expandedTickets.has(t.id)) for (const g of groupLegsByGame(t)) if (g.eventId) ensureDetail(g.league, g.eventId);
@@ -1295,6 +1295,7 @@ async function renderRecord() {
       <div style="text-align:right"><div class="num" style="font-size:28px;font-weight:900">${uTxt}</div><div class="small muted">net units · flat 1u</div></div></div>
       <div class="small muted" style="margin-top:8px">Every graded Play of the Day, wins and losses, graded at the published board price. Updated through ${esc(d.updatedThrough || '—')}. Past results do not guarantee future outcomes.</div>
       <div style="margin-top:10px"><button class="btn" onclick="showView('board')">See today's board</button></div></div>
+      ${kofiCardHTML('record')}
       ${graph}
       <h3>Full history</h3>${rows}` + rgFooterHTML();
   } catch (e) {
@@ -1637,6 +1638,10 @@ async function saveQuiet() {
 }
 
 /* ================= HOME / PROFILE / PEOPLE (video spec layer) ================= */
+function kofiCardHTML(medium) {
+  return `<div class="card"><div class="small muted">Sweat With Wilk runs free. Tips keep the board free and the record public. 18+ · Play responsibly. Analysis only — no outcome is guaranteed.</div>
+    <div style="margin-top:10px"><a class="btn" style="display:inline-block;text-decoration:none" href="https://ko-fi.com/sweatwithwilk?utm_source=app&utm_medium=${medium}&utm_campaign=kofi" target="_blank" rel="noopener">Chip in on Ko-fi</a></div></div>`;
+}
 function rgFooterHTML() {
   return `<div class="rg-footer">
     <div class="rg-brand">SWEAT WITH WILK</div>
